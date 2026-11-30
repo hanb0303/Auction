@@ -23,7 +23,7 @@
   --radius-md: 18px;
   --radius-lg: 22px;
   
-  --font-family: 'SUIT', -apple-system, BlinkMacSystemFont, "Pretendard", sans-serif;
+  --font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Pretendard", "Malgun Gothic", sans-serif;
 }
 
 * {

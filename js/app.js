@@ -584,27 +584,77 @@
     return historyLoadPromise;
   }
 
-  // Load Data
+  // Load Data (Stale-While-Revalidate cache + non-blocking background history/cloud sync)
+  const ACTIVE_CACHE_KEY = 'sar_cached_active_v1';
+
+  function loadCachedActiveData() {
+    try {
+      const raw = localStorage.getItem(ACTIVE_CACHE_KEY);
+      if (!raw) return false;
+      const cached = JSON.parse(raw);
+      if (!cached || !Array.isArray(cached.items) || cached.items.length === 0) return false;
+      state.items = cached.items;
+      state.stats = (cached.stats && typeof cached.stats === 'object') ? cached.stats : {};
+      state.updatedAt = typeof cached.updated_at === 'string' ? cached.updated_at : '';
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function saveCachedActiveData(data) {
+    try {
+      if (data && Array.isArray(data.items) && data.items.length > 0) {
+        localStorage.setItem(ACTIVE_CACHE_KEY, JSON.stringify({
+          updated_at: data.updated_at || '',
+          stats: data.stats || {},
+          items: data.items
+        }));
+      }
+    } catch (_) {}
+  }
+
   async function loadData() {
     state.loadError = false;
-    const historyPromise = state.bookmarks.size > 0 ? ensureHistoryLoaded() : Promise.resolve();
+    const hadCache = loadCachedActiveData();
+    if (hadCache) {
+      renderHeader();
+      renderCards();
+    }
+
+    if (state.bookmarks.size > 0) {
+      ensureHistoryLoaded();
+    }
 
     try {
       const data = await fetchJsonWithTimeout('data/auction_data.json', 10000);
-      state.items = Array.isArray(data && data.items) ? data.items : [];
-      state.stats = (data && data.stats && typeof data.stats === 'object') ? data.stats : {};
-      state.updatedAt = (data && typeof data.updated_at === 'string') ? data.updated_at : '';
+      const nextItems = Array.isArray(data && data.items) ? data.items : [];
+      const nextStats = (data && data.stats && typeof data.stats === 'object') ? data.stats : {};
+      const nextUpdated = (data && typeof data.updated_at === 'string') ? data.updated_at : '';
+      const changed = !hadCache || nextUpdated !== state.updatedAt || nextItems.length !== state.items.length ||
+        (nextItems[0] && state.items[0] && nextItems[0].id !== state.items[0].id);
+
+      state.items = nextItems;
+      state.stats = nextStats;
+      state.updatedAt = nextUpdated;
+      saveCachedActiveData(data);
+
+      migrateAndSyncBookmarks();
+      if (changed) {
+        renderHeader();
+        renderCards();
+      }
     } catch (e) {
-      state.items = FALLBACK_DATA.items;
-      state.stats = FALLBACK_DATA.stats;
-      state.updatedAt = FALLBACK_DATA.updated_at;
-      state.loadError = true;
+      if (!hadCache) {
+        state.items = FALLBACK_DATA.items;
+        state.stats = FALLBACK_DATA.stats;
+        state.updatedAt = FALLBACK_DATA.updated_at;
+        state.loadError = true;
+        renderHeader();
+        renderCards();
+      }
     }
 
-    await historyPromise;
-    migrateAndSyncBookmarks();
-    renderHeader();
-    renderCards();
     pullCloudBookmarks(true);
   }
 
@@ -977,8 +1027,43 @@
     `;
   }
 
+  // Progressive Chunked Card Rendering (fast initial paint + seamless scroll append)
+  const RENDER_BATCH_SIZE = 24;
+  let renderedList = [];
+  let renderedCount = 0;
+  let gridSentinelObserver = null;
+
+  function disconnectGridObserver() {
+    if (gridSentinelObserver) {
+      gridSentinelObserver.disconnect();
+      gridSentinelObserver = null;
+    }
+  }
+
+  function appendNextCardBatch() {
+    if (!el.auctionGrid || renderedCount >= renderedList.length) return;
+    const oldSentinel = document.getElementById('grid-sentinel');
+    if (oldSentinel) oldSentinel.remove();
+
+    const nextSlice = renderedList.slice(renderedCount, renderedCount + RENDER_BATCH_SIZE);
+    renderedCount += nextSlice.length;
+    el.auctionGrid.insertAdjacentHTML('beforeend', nextSlice.map(renderCard).join(''));
+
+    if (renderedCount < renderedList.length) {
+      const sentinel = document.createElement('div');
+      sentinel.id = 'grid-sentinel';
+      sentinel.style.height = '1px';
+      sentinel.setAttribute('aria-hidden', 'true');
+      el.auctionGrid.appendChild(sentinel);
+      if (gridSentinelObserver) gridSentinelObserver.observe(sentinel);
+    } else {
+      disconnectGridObserver();
+    }
+  }
+
   // Render All Cards
   function renderCards() {
+    disconnectGridObserver();
     const list = getFilteredItems();
     if (el.resultCount) el.resultCount.textContent = list.length;
     if (!el.auctionGrid) return;
@@ -1002,7 +1087,29 @@
       el.auctionGrid.innerHTML = `<div class="empty-box">해당하는 경매 물건이 없습니다.<div class="empty-actions"><button type="button" class="btn-secondary" data-action="reset-filters">필터 초기화</button></div></div>`;
       return;
     }
-    el.auctionGrid.innerHTML = list.map(renderCard).join('');
+
+    renderedList = list;
+    renderedCount = Math.min(RENDER_BATCH_SIZE, list.length);
+    el.auctionGrid.innerHTML = list.slice(0, renderedCount).map(renderCard).join('');
+
+    if (renderedCount < list.length) {
+      if (typeof IntersectionObserver !== 'undefined') {
+        const sentinel = document.createElement('div');
+        sentinel.id = 'grid-sentinel';
+        sentinel.style.height = '1px';
+        sentinel.setAttribute('aria-hidden', 'true');
+        el.auctionGrid.appendChild(sentinel);
+        gridSentinelObserver = new IntersectionObserver((entries) => {
+          if (entries.some(e => e.isIntersecting)) {
+            appendNextCardBatch();
+          }
+        }, { rootMargin: '400px 0px' });
+        gridSentinelObserver.observe(sentinel);
+      } else {
+        el.auctionGrid.insertAdjacentHTML('beforeend', list.slice(renderedCount).map(renderCard).join(''));
+        renderedCount = list.length;
+      }
+    }
   }
 
   // Find item across active, history, and snapshots
